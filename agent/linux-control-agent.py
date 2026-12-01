@@ -516,7 +516,151 @@ def services():
         units.append({"name": f[0], "load": f[1], "active": f[2], "sub": f[3],
                       "desc": f[4] if len(f) > 4 else "", "enabled": en, "key": f[0],
                       "state": ["running" if f[3] == "running" else "stopped"] + ([en] if en in ("enabled", "disabled") else [])})
+    # Só serviços "de verdade" (que ligam ou não no boot); os estáticos são peças de outros pacotes.
+    owners = safe(lambda: unit_owners([u["name"] for u in units if u["enabled"] in ("enabled", "disabled")]), {})
+    for u in units:
+        o = owners.get(u["name"])
+        if o and uninstall_block(u["name"], o) is None:
+            u["state"].append("removable")
+            u["owner"] = o.get("pkg") or o.get("path")
     return {"available": True, "units": units}
+
+
+# Desinstalar serviço: remove o pacote dono do arquivo da unidade (ou o arquivo, se foi criado à mão em
+# /etc/systemd/system). Nunca vale para o que mantém o servidor de pé ou acessível.
+PROTECTED_UNIT_RE = re.compile(
+    r"^(linux-control.*|ssh|sshd|systemd-.*|dbus.*|cron|crond|polkit|udev|networking|NetworkManager.*|network|"
+    r"rsyslog|snapd.*|multipathd|lvm2-.*|cloud-.*|apparmor|ufw|firewalld|unattended-upgrades|auditd|"
+    r"getty|serial-getty|user|user-runtime-dir|emergency|rescue|kmod.*|dm-event|blk-availability|snap\..*|"
+    r"grub.*|netplan.*|console-setup|keyboard-setup|setvtrgb|secureboot-db|finalrd|e2scrub.*)\.service$")
+PROTECTED_PKGS = {"systemd", "systemd-sysv", "systemd-resolved", "systemd-timesyncd", "udev", "dbus", "dbus-daemon", "dbus-broker",
+                  "openssh-server", "cron", "cronie", "netplan.io", "network-manager", "NetworkManager", "ifupdown", "util-linux",
+                  "sudo", "polkitd", "policykit-1", "apparmor", "snapd", "rsyslog", "lvm2", "multipath-tools", "cloud-init",
+                  "grub-common", "grub2-tools", "initramfs-tools", "dracut", "login", "procps", "procps-ng", "kmod", "e2fsprogs",
+                  "linux-control-agent", "apt", "dpkg", "base-files", "grub2-common", "grub-pc", "grub-efi-amd64", "shim-signed",
+                  "dracut-core", "netplan-generator", "console-setup-linux", "keyboard-configuration", "secureboot-db", "finalrd"}
+_OWNERS_CACHE = {}
+
+
+def pkg_db_mtime():
+    for p in ("/var/lib/dpkg/status", "/var/lib/rpm/rpmdb.sqlite", "/var/lib/rpm/Packages", "/usr/lib/sysimage/rpm/rpmdb.sqlite"):
+        if os.path.exists(p):
+            return os.path.getmtime(p)
+    return 0
+
+
+def unit_owners(names):
+    """{unidade: {"pkg": pacote} ou {"path": arquivo criado à mão}}. Uma chamada ao systemctl e uma ao dpkg/rpm."""
+    names = [n for n in names if "@" not in n and n.endswith(".service")]
+    if not names or not which("systemctl"):
+        return {}
+    pm = package_manager()
+    key = (tuple(sorted(names)), pkg_db_mtime(), os.path.getmtime("/etc/systemd/system") if os.path.isdir("/etc/systemd/system") else 0)
+    if _OWNERS_CACHE.get("key") == key:
+        return _OWNERS_CACHE["val"]
+    rc, out = run(["systemctl", "show", "-p", "Id", "-p", "FragmentPath", "--"] + names, timeout=30, merge=False)
+    frag = {}
+    for block in out.split("\n\n"):
+        kv = dict(l.split("=", 1) for l in block.splitlines() if "=" in l)
+        if kv.get("Id") in names and kv.get("FragmentPath", "").startswith("/"):
+            frag[kv["Id"]] = kv["FragmentPath"]
+    paths = sorted(set(frag.values()))
+    owner_of = {}
+    if pm == "apt" and paths:
+        # Com /usr mesclado o dpkg pode ter o arquivo registrado em /lib ou em /usr/lib: pergunta pelos dois.
+        alt = {}
+        for p in paths:
+            alt[p] = p
+            if p.startswith("/usr/lib/"):
+                alt[p[4:]] = p
+            elif p.startswith("/lib/"):
+                alt["/usr" + p] = p
+        _, o = run(["dpkg-query", "-S", "--"] + sorted(alt), timeout=30, merge=False)
+        for line in o.splitlines():
+            m = re.match(r"^([^:,\s]+)(?::[a-z0-9]+)?: (/\S+)$", line)
+            if m and m.group(2) in alt:
+                owner_of[alt[m.group(2)]] = m.group(1)
+    elif pm in ("dnf", "yum") and paths:
+        _, o = run(["rpm", "-qf", "--qf", "%{NAME}\n", "--"] + paths, timeout=30, merge=False)
+        lines = o.splitlines()
+        if len(lines) == len(paths):
+            for p, line in zip(paths, lines):
+                if re.fullmatch(r"[A-Za-z0-9._+-]+", line.strip()):
+                    owner_of[p] = line.strip()
+    essential = set()
+    if pm == "apt" and owner_of:
+        _, o = run(["dpkg-query", "-W", "-f=${Package}\t${Priority}\t${Essential}\n", "--"] + sorted(set(owner_of.values())), timeout=30, merge=False)
+        essential = {f[0] for f in (l.split("\t") for l in o.splitlines()) if len(f) == 3 and (f[1] in ("required", "important") or f[2] == "yes")}
+    res = {}
+    for n, p in frag.items():
+        if p in owner_of:
+            res[n] = {"pkg": owner_of[p], "essential": owner_of[p] in essential}
+        elif p.startswith("/etc/systemd/system/") and os.path.isfile(p) and not os.path.islink(p):
+            res[n] = {"path": p}
+    _OWNERS_CACHE.update(key=key, val=res)
+    return res
+
+
+def uninstall_block(unit, owner):
+    """Motivo para recusar a desinstalação, ou None se pode."""
+    if PROTECTED_UNIT_RE.match(unit) or "@" in unit:
+        return "%s é parte essencial do sistema (ou do acesso a ele) e não pode ser desinstalado pelo painel." % unit
+    pkg = owner.get("pkg")
+    if pkg and (owner.get("essential") or pkg in PROTECTED_PKGS or pkg.startswith(("systemd", "linux-image", "linux-modules", "openssh"))):
+        return "O pacote %s é essencial ao sistema e não pode ser removido pelo painel." % pkg
+    return None
+
+
+def apt_essential(pkg):
+    _, out = run(["dpkg-query", "-W", "-f=${Priority}\t${Essential}", "--", pkg], timeout=20, merge=False)
+    f = out.split("\t")
+    return len(f) == 2 and (f[0] in ("required", "important") or f[1] == "yes")
+
+
+def run_service_uninstall(p, state):
+    unit = unit_name(p)
+    owner = unit_owners([unit]).get(unit)
+    if not owner:
+        return 1, ("Não achei quem instalou %s (pacote ou arquivo em /etc/systemd/system). "
+                   "Serviços de aplicativos e de sistema são removidos pela aba Aplicativos ou pelo terminal." % unit)
+    why = uninstall_block(unit, owner)
+    if why:
+        return 1, why
+    pm = package_manager()
+    pkg = owner.get("pkg")
+    if pkg and pm == "apt":
+        if apt_essential(pkg):
+            return 1, "O pacote %s é marcado como essencial/importante pela distribuição; o painel não remove." % pkg
+        _, sim = run(["apt-get", "-s", "remove", "--", pkg], timeout=120, merge=False)
+        gone = sorted(set(re.findall(r"^Remv (\S+)", sim, re.M)))
+        if gone and gone != [pkg]:
+            return 1, ("Remover %s levaria junto outros pacotes que dependem dele:\n  %s\n\nNada foi alterado. "
+                       "Se for isso mesmo, remova pelo terminal." % (pkg, "\n  ".join(gone)))
+    elif pkg and pm in ("dnf", "yum"):
+        rc, t = run(["rpm", "-e", "--test", "--", pkg], timeout=120)
+        if rc != 0:
+            return 1, "Remover %s quebraria outros pacotes; nada foi alterado.\n\n%s" % (pkg, t[-3000:])
+    elif pkg:
+        return 1, "Gerenciador de pacotes não suportado para desinstalar %s." % pkg
+    _, out = run(["systemctl", "disable", "--now", "--", unit], timeout=120)
+    if pkg and pm == "apt":
+        rc, o = run(["apt-get", "-y", "purge" if p.get("purge") else "remove", "--", pkg], timeout=900,
+                    env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+    elif pkg:
+        rc, o = run(["rpm", "-e", "--", pkg], timeout=900)
+    else:
+        path = owner["path"]
+        os.remove(path)
+        dropin = path + ".d"
+        if os.path.isdir(dropin) and not os.path.islink(dropin):
+            shutil.rmtree(dropin)
+        run(["systemctl", "daemon-reload"], timeout=60)
+        run(["systemctl", "reset-failed", "--", unit], timeout=30)
+        rc, o = 0, "Arquivo %s removido." % path
+    _OWNERS_CACHE.clear()
+    state["force_inventory"] = True
+    head = "Serviço %s desinstalado (%s).\n\n" % (unit, "pacote " + pkg if pkg else "arquivo da unidade") if rc == 0 else ""
+    return rc, (head + out + "\n" + o).strip()
 
 
 def ports():
@@ -1646,8 +1790,13 @@ def stacks_status():
                     running += 1 if str(it.get("State", "")).lower() == "running" else 0
             state = "running" if running else "stopped"
         res.append({"name": name, "app": meta.get("app"), "label": meta.get("label"), "url": meta.get("url"), "kind": meta.get("kind"),
-                    "created": meta.get("created"), "key": name, "state": [state, meta.get("kind", "docker")]})
+                    "created": meta.get("created"), "key": name,
+                    "state": [state, meta.get("kind", "docker")] + (["removable"] if stack_removable(meta) else [])})
     return res
+
+
+def stack_removable(meta):
+    return meta.get("kind") == "docker" or meta.get("app") in NATIVE_UNINSTALL
 
 
 def app_catalog():
@@ -1815,6 +1964,8 @@ def run_stack(verb):
         if not d:
             return 1, "Aplicativo %s não encontrado." % p["name"]
         meta = stack_meta(p["name"])
+        if verb == "remove" and meta.get("kind") != "docker":
+            return run_native_remove(p["name"], meta, p.get("remove_data"), state)
         if meta.get("kind") != "docker":
             return 1, "%s foi instalado direto no sistema; gerencie pelos serviços dele." % meta.get("label")
         cc = compose_cmd()
@@ -1841,6 +1992,49 @@ def run_stack(verb):
         state["force_inventory"] = True
         return run(cc + files + ([verb] if verb != "start" else ["up", "-d"]), timeout=600)
     return fn
+
+
+def run_native_remove(name, meta, remove_data, state):
+    cmd = NATIVE_UNINSTALL.get(meta.get("app"))
+    if not cmd:
+        return 1, ("%s foi instalado pelo instalador oficial do fornecedor, que não tem desinstalação automática. "
+                   "Siga a documentação dele." % meta.get("label"))
+    rc, out = run(["/bin/bash", "-c", cmd], timeout=1800, env=dict(os.environ, LCTL_REMOVE_DATA="1" if remove_data else "0"))
+    if rc == 0:
+        shutil.rmtree(os.path.join(STACKS_DIR, name))
+        out += "\n%s desinstalado." % meta.get("label")
+    state["force_inventory"] = True
+    return rc, out[-30000:]
+
+
+# Desinstalação das receitas nativas: o inverso do install_cmd. Com LCTL_REMOVE_DATA=1 apaga configurações e bancos;
+# os sites em /var/www nunca são apagados pelo painel.
+_LAMP_APT = "apache2 apache2-bin apache2-data apache2-utils mariadb-server mariadb-client php libapache2-mod-php php-mysql php-cli php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-soap php-opcache"
+_LEMP_APT = "nginx nginx-common mariadb-server mariadb-client php-fpm php-mysql php-cli php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-soap php-opcache"
+_PHP_DNF = "php php-cli php-fpm php-mysqlnd php-gd php-mbstring php-xml php-intl php-bcmath php-soap php-opcache php-pdo"
+_NATIVE_TPL = (
+    "set -uo pipefail; DATA=${LCTL_REMOVE_DATA:-0}\n"
+    "if command -v apt-get >/dev/null; then\n"
+    "  export DEBIAN_FRONTEND=noninteractive; V=remove; [ \"$DATA\" = 1 ] && V=purge\n"
+    "  systemctl disable --now %(units_apt)s 2>/dev/null\n"
+    "  PKGS=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\\n' %(apt)s 2>/dev/null | awk '$1==\"ii\"{print $2}')\n"
+    "  [ -n \"$PKGS\" ] && apt-get -y $V $PKGS || exit 1\n"
+    "  apt-get -y autoremove $([ \"$DATA\" = 1 ] && echo --purge)\n"
+    "elif command -v dnf >/dev/null; then\n"
+    "  systemctl disable --now %(units_dnf)s 2>/dev/null\n"
+    "  dnf remove -y %(dnf)s || exit 1\n"
+    "else echo 'Sistema não suportado' >&2; exit 1; fi\n"
+    "%(data)s"
+    "echo 'Pronto. Os arquivos dos sites em /var/www não foram apagados.'\n")
+_DB_DATA = "if [ \"$DATA\" = 1 ]; then rm -rf /var/lib/mysql && echo 'Bancos de dados apagados (/var/lib/mysql).'; fi\n"
+NATIVE_UNINSTALL = {
+    "lamp": _NATIVE_TPL % {"units_apt": "apache2 mariadb", "apt": _LAMP_APT, "units_dnf": "httpd mariadb php-fpm",
+                           "dnf": "httpd mod_ssl mariadb-server " + _PHP_DNF, "data": _DB_DATA},
+    "lemp": _NATIVE_TPL % {"units_apt": "nginx mariadb", "apt": _LEMP_APT, "units_dnf": "nginx mariadb php-fpm",
+                           "dnf": "nginx mariadb-server " + _PHP_DNF, "data": _DB_DATA},
+    "webmin": _NATIVE_TPL % {"units_apt": "webmin", "apt": "webmin", "units_dnf": "webmin", "dnf": "webmin",
+                             "data": "if [ \"$DATA\" = 1 ]; then rm -rf /etc/webmin /var/webmin /etc/apt/sources.list.d/webmin*.list /etc/yum.repos.d/webmin.repo; fi\n"},
+}
 
 
 # Receitas pesquisadas na documentação oficial de cada projeto (versões fixas). Revise ao atualizar versões.
@@ -2737,9 +2931,10 @@ ACTIONS = [
      "fields": [f_text("name", "App", STACK_NAME_RE)], "run": run_stack("stop"), "desc": "Para o aplicativo (os dados ficam).", "when": "running"},
     {"id": "stack.start", "group": "Aplicativos", "label": "Iniciar", "level": "change", "target": "stack", "fields": [f_text("name", "App", STACK_NAME_RE)],
      "run": run_stack("start"), "desc": "Liga o aplicativo de novo.", "when": "stopped"},
-    {"id": "stack.remove", "group": "Aplicativos", "label": "Remover", "level": "admin", "confirm": True, "target": "stack",
+    {"id": "stack.remove", "group": "Aplicativos", "label": "Desinstalar", "level": "admin", "confirm": True, "target": "stack",
      "fields": [f_text("name", "App", STACK_NAME_RE), f_bool("remove_data", "Apagar também os dados (banco, uploads). Sem volta.")],
-     "run": run_stack("remove"), "desc": "Remove o aplicativo. Sem marcar a opção, os dados ficam guardados.", "when": "docker"},
+     "timeout": 1800, "run": run_stack("remove"), "when": "removable",
+     "desc": "Desinstala o aplicativo. Sem marcar a opção, os dados (volumes, banco) ficam guardados."},
     {"id": "service.logs", "group": "Serviços", "label": "Logs", "level": "read", "target": "service", "fields": F_SERVICE(),
      "desc": "Últimas 200 linhas de log de um serviço.", "run": run_service_logs},
     {"id": "service.status", "group": "Serviços", "label": "Status", "level": "read", "target": "service", "fields": F_SERVICE(),
@@ -2754,6 +2949,11 @@ ACTIONS = [
      "desc": "Faz o serviço iniciar junto com o servidor.", "run": run_service("enable"), "when": "disabled"},
     {"id": "service.disable", "group": "Serviços", "label": "Não ligar no boot", "level": "change", "target": "service", "fields": F_SERVICE(),
      "desc": "Impede o serviço de iniciar junto com o servidor.", "run": run_service("disable"), "when": "enabled"},
+    {"id": "service.uninstall", "group": "Serviços", "label": "Desinstalar", "level": "admin", "confirm": True, "target": "service",
+     "timeout": 900, "run": run_service_uninstall, "when": "removable",
+     "fields": F_SERVICE() + [f_bool("purge", "Apagar também as configurações do pacote (só Debian/Ubuntu). Sem volta.")],
+     "desc": "Para o serviço e remove o pacote que o instalou (ou o arquivo do serviço, se foi criado à mão). "
+             "Recusa pacotes essenciais do sistema e remoções que levariam outros pacotes junto."},
     {"id": "docker.logs", "group": "Serviços", "label": "Logs", "level": "read", "target": "container", "fields": F_CONTAINER(),
      "desc": "Últimas 200 linhas de log de um container Docker.", "run": run_docker_logs},
     {"id": "docker.restart", "group": "Serviços", "label": "Reiniciar", "level": "change", "target": "container", "fields": F_CONTAINER(),

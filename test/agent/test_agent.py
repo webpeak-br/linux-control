@@ -466,3 +466,85 @@ class Aplicativos(unittest.TestCase):
     def test_nome_de_stack_invalido_e_recusado(self):
         rc, _ = agent.run_stack("logs")({"name": "../etc"}, {})
         self.assertEqual(rc, 1)
+
+    def test_nativo_com_desinstalador_ganha_botao_e_instalador_oficial_nao(self):
+        self.assertTrue(agent.stack_removable({"kind": "native", "app": "lamp"}))
+        self.assertTrue(agent.stack_removable({"kind": "docker", "app": "wordpress"}))
+        self.assertFalse(agent.stack_removable({"kind": "script", "app": "cpanel"}))
+
+    def test_desinstalar_nativo_roda_o_inverso_e_apaga_o_registro(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "lamp"))
+            meta = {"app": "lamp", "label": "LAMP", "kind": "native"}
+            open(os.path.join(d, "lamp", "stack.json"), "w").write(agent.json.dumps(meta))
+            seen = {}
+            def fake_run(cmd, timeout=20, merge=True, shell=False, env=None):
+                seen.update(cmd=cmd, env=env)
+                return (0, "ok")
+            with mock.patch.object(agent, "STACKS_DIR", d), mock.patch.object(agent, "run", side_effect=fake_run):
+                rc, out = agent.run_stack("remove")({"name": "lamp", "remove_data": True}, {})
+            self.assertEqual(rc, 0, out)
+            self.assertIn("apache2", seen["cmd"][2])
+            self.assertEqual(seen["env"]["LCTL_REMOVE_DATA"], "1")
+            self.assertFalse(os.path.exists(os.path.join(d, "lamp")))
+
+    def test_desinstaladores_nativos_sao_bash_valido(self):
+        import subprocess
+        for k, cmd in agent.NATIVE_UNINSTALL.items():
+            self.assertEqual(subprocess.run(["bash", "-n", "-c", cmd]).returncode, 0, k)
+            self.assertNotIn("/var/www", cmd.replace("em /var/www não foram", ""), k)
+
+
+class DesinstalarServico(unittest.TestCase):
+    def test_servicos_essenciais_e_do_acesso_sao_bloqueados(self):
+        for unit, owner in (("ssh.service", {"pkg": "openssh-server"}), ("linux-control-agent.service", {"path": "/etc/systemd/system/x"}),
+                            ("systemd-resolved.service", {"pkg": "systemd-resolved"}), ("getty@tty1.service", {"pkg": "systemd"}),
+                            ("foo.service", {"pkg": "apt"}), ("bar.service", {"pkg": "bar", "essential": True})):
+            self.assertIsNotNone(agent.uninstall_block(unit, owner), unit)
+        self.assertIsNone(agent.uninstall_block("nginx.service", {"pkg": "nginx-core"}))
+
+    def test_recusa_quando_a_remocao_levaria_outros_pacotes(self):
+        calls = []
+        def fake_run(cmd, timeout=20, merge=True, shell=False, env=None):
+            calls.append(cmd)
+            if cmd[:3] == ["apt-get", "-s", "remove"]:
+                return 0, "Remv nginx-core [1]\nRemv nginx [1]\n"
+            return 0, "optional\tno"
+        with mock.patch.object(agent, "unit_owners", return_value={"nginx.service": {"pkg": "nginx-core"}}), \
+             mock.patch.object(agent, "package_manager", return_value="apt"), mock.patch.object(agent, "run", side_effect=fake_run):
+            rc, out = agent.run_service_uninstall({"name": "nginx"}, {})
+        self.assertEqual(rc, 1)
+        self.assertIn("nginx", out)
+        self.assertFalse(any(c[:2] == ["apt-get", "-y"] for c in calls))
+        self.assertFalse(any(c[:2] == ["systemctl", "disable"] for c in calls))
+
+    def test_remove_so_o_pacote_dono_com_purge_opcional(self):
+        calls = []
+        def fake_run(cmd, timeout=20, merge=True, shell=False, env=None):
+            calls.append(cmd)
+            if cmd[:3] == ["apt-get", "-s", "remove"]:
+                return 0, "Remv chrony [4.5]\n"
+            return 0, "optional\tno"
+        st = {}
+        with mock.patch.object(agent, "unit_owners", return_value={"chrony.service": {"pkg": "chrony"}}), \
+             mock.patch.object(agent, "package_manager", return_value="apt"), mock.patch.object(agent, "run", side_effect=fake_run):
+            rc, out = agent.run_service_uninstall({"name": "chrony", "purge": True}, st)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(["apt-get", "-y", "purge", "--", "chrony"], calls)
+        self.assertTrue(st["force_inventory"])
+
+    def test_unidade_criada_a_mao_tem_o_arquivo_apagado(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "meuapp.service")
+            open(path, "w").write("[Service]\n")
+            with mock.patch.object(agent, "unit_owners", return_value={"meuapp.service": {"path": path}}), \
+                 mock.patch.object(agent, "run", return_value=(0, "")):
+                rc, out = agent.run_service_uninstall({"name": "meuapp"}, {})
+            self.assertEqual(rc, 0, out)
+            self.assertFalse(os.path.exists(path))
+
+    def test_sem_dono_conhecido_nao_faz_nada(self):
+        with mock.patch.object(agent, "unit_owners", return_value={}), mock.patch.object(agent, "run") as r:
+            rc, _ = agent.run_service_uninstall({"name": "misterio"}, {})
+        self.assertEqual(rc, 1)
+        r.assert_not_called()
