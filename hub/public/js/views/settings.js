@@ -49,7 +49,7 @@ async function keys(el) {
       Só a chave <b>pública</b> (arquivo <code>.pub</code>) é aceita.</p>
       <div class="tbl-wrap"><table><tbody>${rows || '<tr><td class="muted">Nenhuma chave cadastrada.</td></tr>'}</tbody></table></div></div>
     <div class="panel narrow"><h3>Cadastrar chave</h3><form id="kf">
-      ${row('kn', 'Nome', text('kn', '', 'placeholder="Notebook do Marcos" maxlength="80"'), 'Vazio usa o comentário da chave.')}
+      ${row('kn', 'Nome', text('kn', '', 'placeholder="Notebook da Ana" maxlength="80"'), 'Vazio usa o comentário da chave.')}
       ${row('kk', 'Chave pública', '<textarea id="kk" rows="4" placeholder="ssh-ed25519 AAAA… usuario@maquina"></textarea>',
         'No seu computador: <code>cat ~/.ssh/id_ed25519.pub</code> (Windows: <code>type %USERPROFILE%\\.ssh\\id_ed25519.pub</code>).')}
       ${row('kfile', 'Ou envie o arquivo .pub', '<input type="file" id="kfile" accept=".pub,text/plain">')}
